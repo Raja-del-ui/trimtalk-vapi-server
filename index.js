@@ -68,6 +68,59 @@ function hasOverlap(start1, end1, start2, end2) {
   return start1 < end2 && end1 > start2;
 }
 
+/**
+ * Stable slot-lock id. MUST stay byte-identical to slotLockKey() in
+ * src/services/appointmentService.ts so the phone pipeline and the in-app
+ * pipeline contend on the SAME Firestore document for the same slot.
+ */
+function slotLockId(staffId, date, time) {
+  return `${staffId}_${date}_${time}`.replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+/**
+ * Resolve the staff member for this booking. The Vapi tool schema does not
+ * collect a staff preference, so mirror browserVoice.createBookingFromSlots():
+ * use the first active member, otherwise leave the booking unassigned.
+ */
+async function resolveStaff(staffId, staffName) {
+  const explicitId = typeof staffId === 'string' && staffId.trim() ? staffId.trim() : '';
+  const explicitName = typeof staffName === 'string' && staffName.trim() ? staffName.trim() : '';
+
+  if (explicitId) {
+    try {
+      const snap = await db.collection('staff').doc(explicitId).get();
+      if (snap.exists) {
+        const data = snap.data() || {};
+        return { id: snap.id, name: data.name || explicitName || explicitId };
+      }
+    } catch (e) {
+      console.warn('Could not load staff member, using the provided id:', e);
+    }
+    return { id: explicitId, name: explicitName || explicitId };
+  }
+
+  try {
+    const snap = await db.collection('staff').get();
+    const active = snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() || {}) }))
+      .filter((s) => s.status === 'Available' || s.status === 'Busy');
+    if (active.length) {
+      return { id: active[0].id, name: active[0].name || 'Unassigned' };
+    }
+  } catch (e) {
+    console.warn('Could not list staff members:', e);
+  }
+
+  return { id: 'Unassigned', name: explicitName || 'Unassigned' };
+}
+
+// Helper: duration may be a number (new) or "30 min" (legacy) -> minutes
+function durationMinutes(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const parsed = parseInt(String(value ?? '').replace(/\D/g, ''), 10);
+  return Number.isNaN(parsed) || parsed <= 0 ? 30 : parsed;
+}
+
 // Health check endpoint
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
@@ -77,7 +130,7 @@ app.get('/health', (req, res) => {
 app.post('/api/vapi-book', async (req, res) => {
   try {
     // Extract data from Vapi webhook
-    const { customerName, phoneNumber, service, date, time, staffId } = req.body;
+    const { customerName, phoneNumber, service, date, time, staffId, staff } = req.body;
 
     // Validate required fields
     if (!customerName || !phoneNumber || !service || !date || !time) {
@@ -127,65 +180,77 @@ app.post('/api/vapi-book', async (req, res) => {
     const endMinutes = startMinutes + duration;
     const endTime = minutesToTime(endMinutes);
 
-    // 3. Check for conflicts with existing appointments
-    // We need staffId to check conflicts for the specific staff member
-    // If staffId not provided, check all appointments for that date/time
-    let conflictQuery = db.collection('appointments')
-      .where('date', '==', date)
-      .where('status', 'in', ['Pending', 'Confirmed', 'Completed']);
-    
-    if (staffId) {
-      conflictQuery = conflictQuery.where('staffId', '==', staffId);
-    }
+    // 3. Atomic booking (R1/R6): slot-lock check + overlap scan + appointment
+    //    write run in ONE Firestore transaction, exactly like
+    //    appointmentService.createAppointment(). A blind add() could race the
+    //    in-app pipeline and create overlapping bookings.
+    const staffRef = await resolveStaff(staffId, staff);
+    const appointmentRef = db.collection('appointments').doc();
+    const lockRef = db.collection('slotLocks').doc(slotLockId(staffRef.id, date, time));
 
-    const existingAppointmentsSnap = await conflictQuery.get();
-    
-    let hasConflict = false;
-    let conflictingAppointment = null;
-
-    for (const doc of existingAppointmentsSnap.docs) {
-      const existing = doc.data();
-      const existingStart = timeToMinutes(existing.time);
-      const existingDuration = existing.duration || 30;
-      const existingEnd = existingStart + existingDuration;
-
-      if (hasOverlap(startMinutes, endMinutes, existingStart, existingEnd)) {
-        hasConflict = true;
-        conflictingAppointment = existing;
-        break;
-      }
-    }
-
-    if (hasConflict) {
-      console.log('Conflict detected:', conflictingAppointment);
-      return res.status(200).json({
-        result: 'Error: This time slot is already booked for the requested duration. Please ask the customer for another time.'
-      });
-    }
-
-    // 4. No conflict - save the appointment
+    // Same document schema as the app (R5): customer/phone/staff/staffId.
     const appointmentData = {
-      customerName: customerName.trim(),
-      phoneNumber: phoneNumber.trim(),
+      customer: customerName.trim(),
+      phone: phoneNumber.trim(),
       service: service.trim(),
+      staff: staffRef.name,
+      staffId: staffRef.id,
       date: date,
       time: time,
       endTime: endTime,
-      duration: duration,
+      duration: `${duration} min`,
       status: 'Pending',
+      notes: 'Booked via Vapi phone call',
       createdByAI: true,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     };
 
-    // Add staffId if provided
-    if (staffId) {
-      appointmentData.staffId = staffId;
+    const outcome = await db.runTransaction(async (tx) => {
+      // Reads must complete before any write inside a transaction.
+      const lockSnap = await tx.get(lockRef);
+      if (lockSnap.exists) {
+        return { conflict: 'This time slot is already booked for this staff member.' };
+      }
+
+      let conflictQuery = db.collection('appointments')
+        .where('date', '==', date)
+        .where('status', 'in', ['Pending', 'Confirmed', 'Completed']);
+      // Unassigned bookings cannot be attributed to one chair, so scan all
+      // staff (same fallback the previous implementation used).
+      if (staffRef.id !== 'Unassigned') {
+        conflictQuery = conflictQuery.where('staffId', '==', staffRef.id);
+      }
+
+      const existingSnap = await tx.get(conflictQuery);
+
+      for (const docSnap of existingSnap.docs) {
+        const existing = docSnap.data() || {};
+        const existingStart = timeToMinutes(existing.time);
+        const existingEnd = existingStart + durationMinutes(existing.duration);
+        if (hasOverlap(startMinutes, endMinutes, existingStart, existingEnd)) {
+          return { conflict: 'This time slot is already booked for the requested duration.' };
+        }
+      }
+
+      tx.set(appointmentRef, appointmentData);
+      tx.set(lockRef, {
+        appointmentId: appointmentRef.id,
+        staffId: staffRef.id,
+        date: date,
+        time: time,
+      });
+      return { conflict: null, appointmentId: appointmentRef.id };
+    });
+
+    if (outcome.conflict) {
+      console.log('Conflict detected:', outcome.conflict);
+      return res.status(200).json({
+        result: `Error: ${outcome.conflict} Please ask the customer for another time.`
+      });
     }
 
-    // Write to Firestore
-    const docRef = await db.collection('appointments').add(appointmentData);
-    console.log('Appointment created:', docRef.id, appointmentData);
+    console.log('Appointment created:', outcome.appointmentId, appointmentData);
 
     // Return simple success response for Vapi
     res.status(200).json({
