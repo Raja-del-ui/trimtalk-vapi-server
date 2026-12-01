@@ -6,6 +6,7 @@
 const express = require('express');
 const cors = require('cors');
 const admin = require('firebase-admin');
+const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -124,6 +125,21 @@ function durationMinutes(value) {
 // Health check endpoint
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Authenticate the Vapi webhook with a shared secret (timing-safe compare).
+const VAPI_SHARED_SECRET = process.env.VAPI_SHARED_SECRET;
+app.use('/api/vapi-book', (req, res, next) => {
+  if (!VAPI_SHARED_SECRET) {
+    return res.status(500).json({ error: 'VAPI_SHARED_SECRET not configured' });
+  }
+  const got = req.get('x-vapi-secret') ?? '';
+  const a = Buffer.from(got);
+  const b = Buffer.from(VAPI_SHARED_SECRET);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+  next();
 });
 
 // Vapi webhook endpoint for appointment booking
@@ -262,6 +278,56 @@ app.post('/api/vapi-book', async (req, res) => {
     res.status(500).json({
       result: 'Failed to book appointment. Please try again.'
     });
+  }
+});
+
+// AI booking-turn proxy: keeps OPENROUTER_API_KEY server-side.
+app.post('/api/ai/booking-turn', async (req, res) => {
+  const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+  if (!OPENROUTER_API_KEY) {
+    return res.status(500).json({ error: 'OPENROUTER_API_KEY not configured' });
+  }
+
+  const { messages, systemPrompt, model } = req.body || {};
+  const finalMessages = Array.isArray(messages) && messages.length
+    ? messages
+    : [{ role: 'system', content: systemPrompt || '' }];
+  const targetModel = (typeof model === 'string' && model.trim())
+    ? model.trim()
+    : (process.env.OPENROUTER_MODEL || 'inclusionai/ling-3.2-flash:free');
+
+  try {
+    const upstream = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'http://localhost:8083',
+        'X-Title': 'TrimTalk AI',
+      },
+      body: JSON.stringify({
+        model: targetModel,
+        messages: finalMessages,
+        temperature: 0.3,
+        max_tokens: 200,
+        response_format: { type: 'json_object' },
+      }),
+    });
+
+    const text = await upstream.text();
+    if (!upstream.ok) {
+      return res.status(upstream.status).json({ error: 'openrouter_error', status: upstream.status, detail: text });
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return res.status(502).json({ error: 'invalid_upstream_json', detail: text });
+    }
+    return res.status(200).json(parsed);
+  } catch (e) {
+    return res.status(502).json({ error: 'openrouter_unreachable', detail: e.message });
   }
 });
 
