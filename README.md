@@ -65,6 +65,9 @@ git push -u origin main
 | Key | Value |
 |-----|-------|
 | `FIREBASE_SERVICE_ACCOUNT` | **Paste the ENTIRE JSON content** from your Firebase service account key file |
+| `VAPI_SHARED_SECRET` | Random string; sent by Vapi as the `x-vapi-secret` header |
+| `OPENROUTER_API_KEY` | OpenRouter provider key (server-side only) |
+| `PROXY_SHARED_SECRET` | Random string; sent by the app as `x-proxy-secret` |
 
 ⚠️ **Important**: Copy the ENTIRE JSON (including `{` and `}`) as a single line value. Render will handle the escaping.
 
@@ -72,6 +75,8 @@ Optional environment variables:
 | Key | Value | Required |
 |-----|-------|----------|
 | `PORT` | `3000` | No (Render sets automatically) |
+| `OPENROUTER_MODEL` | `inclusionai/ling-3.2-flash:free` | No |
+| `EXPO_PUBLIC_APP_ORIGIN` | `https://your-app.web.app` | No (restricts proxy CORS) |
 
 ---
 
@@ -106,6 +111,13 @@ Optional environment variables:
    }
    ```
 3. Set the **Webhook URL** to: `https://YOUR_RENDER_URL.onrender.com/api/vapi-book`
+4. Add the shared secret header so the webhook accepts the call:
+   - **Headers**: `x-vapi-secret: <VAPI_SHARED_SECRET value>`
+
+> Response shape: the webhook currently returns a flat `{ "result": "..." }`. If your
+> Vapi tool is configured to expect the tool-call envelope, change the two success/
+> conflict responses to `{ "results": [{ "toolCallId": "<id>", "result": "..." }] }`
+> and confirm the assistant speaks the confirmation on a test call.
 
 ---
 
@@ -148,7 +160,10 @@ Server runs at `http://localhost:3000`
 
 - The `FIREBASE_SERVICE_ACCOUNT` key has admin access - keep it secret!
 - Render encrypts environment variables at rest
-- Consider adding API key validation for production use
+- `/api/vapi-book` requires `x-vapi-secret` (timing-safe compare, fail-closed)
+- `/api/ai/booking-turn` requires `x-proxy-secret`, allow-lists the model and
+  rate-limits per IP (30 requests/min) so the OpenRouter key cannot be drained
+- The server pings `/health` every 10 minutes to reduce free-tier spin-down
 
 ---
 
@@ -163,7 +178,7 @@ Server runs at `http://localhost:3000`
 
 ```
 vapi-server/
-├── index.js          # Express server with /api/vapi-book endpoint
+├── index.js          # Express server: /api/vapi-book + /api/ai/booking-turn
 ├── package.json      # Dependencies
 └── README.md         # This file
 ```

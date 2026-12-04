@@ -4,16 +4,37 @@
  */
 
 const express = require('express');
-const cors = require('cors');
 const admin = require('firebase-admin');
 const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Middleware
-app.use(cors());
-app.use(express.json());
+// Keep Render's free instance from spinning down between demo calls.
+// Render answers TCP/TLS pings without waking the app, but this also covers
+// platforms that terminate idle HTTP connections.
+setInterval(() => {
+  try {
+    require('http').get(`http://127.0.0.1:${PORT}/health`, () => {});
+  } catch { /* ignore */ }
+}, 10 * 60 * 1000).unref();
+
+// CORS: the Vapi webhook is server-to-server, so no origin is required. The AI
+// proxy is called by the Expo web build, so an explicit allow-list is used when
+// EXPO_PUBLIC_APP_ORIGIN is set; otherwise any origin is accepted (the proxy is
+// still protected by the shared secret + rate limit below).
+const APP_ORIGIN = process.env.EXPO_PUBLIC_APP_ORIGIN;
+app.use((req, res, next) => {
+  if (APP_ORIGIN) {
+    res.setHeader('Access-Control-Allow-Origin', APP_ORIGIN);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-vapi-secret, x-proxy-secret');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    if (req.method === 'OPTIONS') return res.sendStatus(204);
+  }
+  next();
+});
+app.use(express.json({ limit: '64kb' }));
 
 // Initialize Firebase Admin
 let db = null;
@@ -122,7 +143,51 @@ function durationMinutes(value) {
   return Number.isNaN(parsed) || parsed <= 0 ? 30 : parsed;
 }
 
-// Health check endpoint
+/**
+ * Resolve (or lazily create) the customer record for a phone booking so the
+ * appointment carries customerId, matching the in-app pipeline's schema.
+ */
+async function resolveCustomerRef(phoneNumber, customerName) {
+  const phone = String(phoneNumber || '').trim();
+  const name = String(customerName || '').trim();
+  if (!phone && !name) return null;
+
+  try {
+    if (phone) {
+      const byPhone = await db.collection('customers')
+        .where('phone', '==', phone)
+        .limit(1)
+        .get();
+      if (!byPhone.empty) {
+        const data = byPhone.docs[0].data() || {};
+        return { id: byPhone.docs[0].id, name: data.name || name || phone };
+      }
+    }
+    if (name) {
+      const byName = await db.collection('customers')
+        .where('name', '==', name)
+        .limit(1)
+        .get();
+      if (!byName.empty) {
+        const data = byName.docs[0].data() || {};
+        return { id: byName.docs[0].id, name: data.name || name };
+      }
+    }
+
+    const created = await db.collection('customers').add({
+      name: name || phone,
+      phone: phone,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return { id: created.id, name: name || phone };
+  } catch (e) {
+    console.warn('Could not resolve customer, booking without customerId:', e);
+    return null;
+  }
+}
+
+// Health check endpoint (also used by the internal keep-alive ping)
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
@@ -169,16 +234,22 @@ app.post('/api/vapi-book', async (req, res) => {
       });
     }
 
-    // 1. Fetch the real service duration from Firestore
+    // 1. Fetch the real service duration (and price, for schema parity) from Firestore
     let duration = 30; // default fallback
+    let servicePrice = 0;
+    let serviceId;
     try {
       const servicesSnap = await db.collection('services')
         .where('name', '==', service.trim())
         .limit(1)
         .get();
-      
+
       if (!servicesSnap.empty) {
         const serviceDoc = servicesSnap.docs[0].data();
+        serviceId = servicesSnap.docs[0].id;
+        if (typeof serviceDoc.price === 'number' && Number.isFinite(serviceDoc.price)) {
+          servicePrice = serviceDoc.price;
+        }
         if (serviceDoc.duration && typeof serviceDoc.duration === 'number') {
           duration = serviceDoc.duration;
         } else if (serviceDoc.duration && typeof serviceDoc.duration === 'string') {
@@ -191,33 +262,45 @@ app.post('/api/vapi-book', async (req, res) => {
       console.warn('Could not fetch service duration, using default 30:', e);
     }
 
-    // 2. Calculate end time
+    // 2. Resolve the customer record so phone bookings carry customerId like
+    //    in-app bookings (report/visit joins key off it).
+    const customerRef = await resolveCustomerRef(phoneNumber, customerName);
+
+    // 3. Calculate end time
     const startMinutes = timeToMinutes(time);
     const endMinutes = startMinutes + duration;
     const endTime = minutesToTime(endMinutes);
 
-    // 3. Atomic booking (R1/R6): slot-lock check + overlap scan + appointment
+    // 4. Atomic booking (R1/R6): slot-lock check + overlap scan + appointment
     //    write run in ONE Firestore transaction, exactly like
     //    appointmentService.createAppointment(). A blind add() could race the
     //    in-app pipeline and create overlapping bookings.
     const staffRef = await resolveStaff(staffId, staff);
     const appointmentRef = db.collection('appointments').doc();
-    const lockRef = db.collection('slotLocks').doc(slotLockId(staffRef.id, date, time));
+    // Unassigned bookings must still contend with app bookings: the app falls
+    // back to the literal staffId 'Unassigned', so the lock key must match.
+    const lockStaffId = staffRef.id || 'Unassigned';
+    const lockRef = db.collection('slotLocks').doc(slotLockId(lockStaffId, date, time));
 
-    // Same document schema as the app (R5): customer/phone/staff/staffId.
+    // Same document schema as the app (R5): customer/customerId/phone/staff/
+    // staffId/price/createdByAI, plus source for channel traceability.
     const appointmentData = {
-      customer: customerName.trim(),
+      customer: customerRef ? customerRef.name : customerName.trim(),
+      customerId: customerRef ? customerRef.id : undefined,
       phone: phoneNumber.trim(),
       service: service.trim(),
+      serviceId: serviceId,
       staff: staffRef.name,
-      staffId: staffRef.id,
+      staffId: lockStaffId,
       date: date,
       time: time,
       endTime: endTime,
       duration: `${duration} min`,
+      price: servicePrice,
       status: 'Pending',
       notes: 'Booked via Vapi phone call',
       createdByAI: true,
+      source: 'vapi',
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     };
@@ -252,7 +335,7 @@ app.post('/api/vapi-book', async (req, res) => {
       tx.set(appointmentRef, appointmentData);
       tx.set(lockRef, {
         appointmentId: appointmentRef.id,
-        staffId: staffRef.id,
+        staffId: lockStaffId,
         date: date,
         time: time,
       });
@@ -264,6 +347,19 @@ app.post('/api/vapi-book', async (req, res) => {
       return res.status(200).json({
         result: `Error: ${outcome.conflict} Please ask the customer for another time.`
       });
+    }
+
+    // In-app confirmation notification (FR-46) — same fan-out as the app path.
+    try {
+      await db.collection('notifications').add({
+        userId: 'all',
+        title: 'Appointment Booked',
+        message: `${appointmentData.customer} · ${appointmentData.service} on ${appointmentData.date} at ${appointmentData.time}`,
+        read: false,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+    } catch (e) {
+      console.warn('Could not create booking notification:', e);
     }
 
     console.log('Appointment created:', outcome.appointmentId, appointmentData);
@@ -281,8 +377,63 @@ app.post('/api/vapi-book', async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
 // AI booking-turn proxy: keeps OPENROUTER_API_KEY server-side.
+// Protected by a shared secret (x-proxy-secret), a model allow-list and a
+// per-IP token bucket so the endpoint cannot be used as an open LLM relay.
+// ---------------------------------------------------------------------------
+const PROXY_SHARED_SECRET = process.env.PROXY_SHARED_SECRET;
+const ALLOWED_MODELS = new Set(
+  [
+    process.env.OPENROUTER_MODEL,
+    'inclusionai/ling-3.2-flash:free',
+    'baidu/ernie-5.5-flash-preview:free',
+    'recursive/flint-v1.0:free',
+    'openrouter/free',
+  ].filter(Boolean)
+);
+
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const RATE_LIMIT_MAX = 30;
+const rateBuckets = new Map();
+
+function rateLimited(key) {
+  const now = Date.now();
+  const bucket = rateBuckets.get(key);
+  if (!bucket || now - bucket.start > RATE_LIMIT_WINDOW_MS) {
+    rateBuckets.set(key, { start: now, count: 1 });
+    return false;
+  }
+  bucket.count += 1;
+  return bucket.count > RATE_LIMIT_MAX;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets) {
+    if (now - bucket.start > RATE_LIMIT_WINDOW_MS) rateBuckets.delete(key);
+  }
+}, RATE_LIMIT_WINDOW_MS).unref();
+
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a));
+  const bufB = Buffer.from(String(b));
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
 app.post('/api/ai/booking-turn', async (req, res) => {
+  if (!PROXY_SHARED_SECRET) {
+    return res.status(500).json({ error: 'PROXY_SHARED_SECRET not configured' });
+  }
+  if (!safeEqual(req.get('x-proxy-secret') ?? '', PROXY_SHARED_SECRET)) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  if (rateLimited(ip)) {
+    return res.status(429).json({ error: 'rate_limited' });
+  }
+
   const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
   if (!OPENROUTER_API_KEY) {
     return res.status(500).json({ error: 'OPENROUTER_API_KEY not configured' });
@@ -292,8 +443,11 @@ app.post('/api/ai/booking-turn', async (req, res) => {
   const finalMessages = Array.isArray(messages) && messages.length
     ? messages
     : [{ role: 'system', content: systemPrompt || '' }];
-  const targetModel = (typeof model === 'string' && model.trim())
+  const requested = (typeof model === 'string' && model.trim())
     ? model.trim()
+    : (process.env.OPENROUTER_MODEL || 'inclusionai/ling-3.2-flash:free');
+  const targetModel = ALLOWED_MODELS.has(requested)
+    ? requested
     : (process.env.OPENROUTER_MODEL || 'inclusionai/ling-3.2-flash:free');
 
   try {
