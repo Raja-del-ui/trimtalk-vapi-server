@@ -67,7 +67,8 @@ git push -u origin main
 | `FIREBASE_SERVICE_ACCOUNT` | **Paste the ENTIRE JSON content** from your Firebase service account key file |
 | `VAPI_SHARED_SECRET` | Random string; sent by Vapi as the `x-vapi-secret` header |
 | `OPENROUTER_API_KEY` | OpenRouter provider key (server-side only) |
-| `PROXY_SHARED_SECRET` | Random string; sent by the app as `x-proxy-secret` |
+| `PROXY_SHARED_SECRET` | Random string; must equal the app's `EXPO_PUBLIC_PROXY_SECRET` |
+| `EXPO_PUBLIC_APP_ORIGIN` | Web origin allowed to call the proxy (e.g. `http://localhost:8083`) |
 
 ⚠️ **Important**: Copy the ENTIRE JSON (including `{` and `}`) as a single line value. Render will handle the escaping.
 
@@ -76,7 +77,6 @@ Optional environment variables:
 |-----|-------|----------|
 | `PORT` | `3000` | No (Render sets automatically) |
 | `OPENROUTER_MODEL` | `inclusionai/ling-3.2-flash:free` | No |
-| `EXPO_PUBLIC_APP_ORIGIN` | `https://your-app.web.app` | No (restricts proxy CORS) |
 
 ---
 
