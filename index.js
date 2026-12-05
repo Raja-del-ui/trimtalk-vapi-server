@@ -195,13 +195,22 @@ app.get('/health', (req, res) => {
 // Authenticate the Vapi webhook with a shared secret (timing-safe compare).
 const VAPI_SHARED_SECRET = process.env.VAPI_SHARED_SECRET;
 app.use('/api/vapi-book', (req, res, next) => {
+  // --- TEMPORARY DIAGNOSTICS (remove after the Vapi handshake is verified) ---
+  console.log('--- Incoming Vapi Request ---');
+  console.log('x-vapi-secret received:', req.get('x-vapi-secret'));
+  console.log('VAPI_SHARED_SECRET env:', process.env.VAPI_SHARED_SECRET ? 'SET (length ' + process.env.VAPI_SHARED_SECRET.length + ')' : 'UNDEFINED');
+  console.log('header names:', Object.keys(req.headers).join(', '));
+
   if (!VAPI_SHARED_SECRET) {
+    console.log('Auth failed: VAPI_SHARED_SECRET is not configured on Render.');
     return res.status(500).json({ error: 'VAPI_SHARED_SECRET not configured' });
   }
   const got = req.get('x-vapi-secret') ?? '';
   const a = Buffer.from(got);
   const b = Buffer.from(VAPI_SHARED_SECRET);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    console.log('Auth failed. Length match:', a.length === b.length);
+    console.log('Auth failed. Received length:', a.length, 'Expected length:', b.length);
     return res.status(401).json({ error: 'unauthorized' });
   }
   next();
