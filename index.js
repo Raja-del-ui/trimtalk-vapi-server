@@ -207,11 +207,54 @@ app.use('/api/vapi-book', (req, res, next) => {
   next();
 });
 
+/**
+ * Vapi sends the tool-call id in one of several envelopes depending on the
+ * assistant/tool configuration. Extract it defensively; when absent we fall
+ * back to the flat `{ result }` shape for backwards compatibility.
+ */
+function extractToolCallId(body) {
+  const b = body || {};
+  const message = b.message || {};
+  const candidates = [
+    message.toolCalls?.[0]?.id,
+    message.toolWithToolCallList?.[0]?.toolCall?.id,
+    message.toolCall?.id,
+    b.toolCalls?.[0]?.id,
+    b.toolWithToolCallList?.[0]?.toolCall?.id,
+    b.toolCall?.id,
+    b.toolCallId,
+  ];
+  return candidates.find((value) => typeof value === 'string' && value.length > 0) || null;
+}
+
+/** Build the response Vapi's function-tool contract expects. */
+function vapiReply(toolCallId, result) {
+  if (!toolCallId) return { result };
+  return { results: [{ toolCallId, result }] };
+}
+
 // Vapi webhook endpoint for appointment booking
 app.post('/api/vapi-book', async (req, res) => {
+  // Defensive logging: verify the exact incoming envelope in Render logs.
+  console.log('Vapi Payload:', JSON.stringify(req.body, null, 2));
+
+  const toolCallId = extractToolCallId(req.body);
+
   try {
-    // Extract data from Vapi webhook
-    const { customerName, phoneNumber, service, date, time, staffId, staff } = req.body;
+    // Extract data from Vapi webhook. Some configurations nest the arguments
+    // under message.toolCalls[0].function.arguments (a JSON string).
+    let payload = req.body || {};
+    if (!payload.customerName && payload.message) {
+      const nested = payload.message.toolCalls?.[0]?.function?.arguments
+        ?? payload.message.toolWithToolCallList?.[0]?.toolCall?.function?.arguments;
+      if (typeof nested === 'string') {
+        try { payload = { ...payload, ...JSON.parse(nested) }; } catch { /* keep raw */ }
+      } else if (nested && typeof nested === 'object') {
+        payload = { ...payload, ...nested };
+      }
+    }
+
+    const { customerName, phoneNumber, service, date, time, staffId, staff } = payload;
 
     // Validate required fields
     if (!customerName || !phoneNumber || !service || !date || !time) {
@@ -344,9 +387,7 @@ app.post('/api/vapi-book', async (req, res) => {
 
     if (outcome.conflict) {
       console.log('Conflict detected:', outcome.conflict);
-      return res.status(200).json({
-        result: `Error: ${outcome.conflict} Please ask the customer for another time.`
-      });
+      return res.status(200).json(vapiReply(toolCallId, `Error: ${outcome.conflict} Please ask the customer for another time.`));
     }
 
     // In-app confirmation notification (FR-46) — same fan-out as the app path.
@@ -364,10 +405,8 @@ app.post('/api/vapi-book', async (req, res) => {
 
     console.log('Appointment created:', outcome.appointmentId, appointmentData);
 
-    // Return simple success response for Vapi
-    res.status(200).json({
-      result: 'Appointment booked successfully!'
-    });
+    // Return the tool-call envelope Vapi expects (falls back to flat result).
+    res.status(200).json(vapiReply(toolCallId, 'Appointment booked successfully!'));
 
   } catch (error) {
     console.error('Error booking appointment:', error);
